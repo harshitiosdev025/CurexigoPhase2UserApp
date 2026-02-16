@@ -1,4 +1,4 @@
-import React, { useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation as useRouterLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertCircle,
@@ -17,8 +17,9 @@ import {
   UserRound,
   X,
 } from 'lucide-react';
+import { io } from 'socket.io-client';
 import { AuthContext } from '../context/AuthContext';
-import { buildApiUrl } from '../config/api';
+import { API_BASE_URL, buildApiUrl } from '../config/api';
 
 const orderStatusSteps = [
   { key: 'placed', label: 'Order Placed' },
@@ -154,6 +155,7 @@ const OrderTracking = () => {
   const [isLocating, setIsLocating] = useState(false);
   const [locationError, setLocationError] = useState('');
   const [userCoords, setUserCoords] = useState(null);
+  const socketRef = useRef(null);
 
   const returnTo = useMemo(
     () => `${routerLocation.pathname}${routerLocation.search}`,
@@ -301,6 +303,72 @@ const OrderTracking = () => {
 
     return () => clearInterval(intervalId);
   }, [loadOrder, loadOrders, token, user]);
+
+  useEffect(() => {
+    if (!user || !token || !orderId) {
+      return undefined;
+    }
+
+    const socket = io(API_BASE_URL, {
+      transports: ['websocket'],
+      withCredentials: false,
+    });
+    socketRef.current = socket;
+
+    const handleConnect = () => {
+      socket.emit('user:watch-order', {
+        orderId,
+        userId: user.id,
+      });
+    };
+
+    const mergeSocketOrder = (incomingOrder) => {
+      if (!incomingOrder || !incomingOrder.id) {
+        return;
+      }
+
+      setOrders((previousOrders) => {
+        const filtered = previousOrders.filter((entry) => entry.id !== incomingOrder.id);
+        const nextOrders = [incomingOrder, ...filtered];
+        nextOrders.sort(
+          (left, right) =>
+            new Date(right.createdAt || 0).getTime() - new Date(left.createdAt || 0).getTime()
+        );
+        return nextOrders;
+      });
+
+      if (incomingOrder.id !== orderId) {
+        return;
+      }
+
+      setOrder((previousOrder) => {
+        const previousPrescription = previousOrder?.prescription || {};
+        const incomingPrescription = incomingOrder.prescription || {};
+        return {
+          ...incomingOrder,
+          prescription: {
+            ...incomingPrescription,
+            dataUrl: incomingPrescription.dataUrl || previousPrescription.dataUrl || '',
+            mimeType: incomingPrescription.mimeType || previousPrescription.mimeType || '',
+            fileName: incomingPrescription.fileName || previousPrescription.fileName || '',
+            uploadedAt: incomingPrescription.uploadedAt || previousPrescription.uploadedAt || null,
+          },
+        };
+      });
+    };
+
+    socket.on('connect', handleConnect);
+    socket.on('order:updated', mergeSocketOrder);
+    socket.on('order:new', mergeSocketOrder);
+
+    return () => {
+      socket.off('connect', handleConnect);
+      socket.off('order:updated', mergeSocketOrder);
+      socket.off('order:new', mergeSocketOrder);
+      socket.disconnect();
+      socketRef.current = null;
+    };
+  }, [orderId, token, user?.id]);
 
   useEffect(() => {
     if (!order || userCoords || isLocating) {

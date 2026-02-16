@@ -22,6 +22,52 @@ const ALLOWED_ORDER_STATUSES = new Set([
   'cancelled',
 ]);
 const RIDER_APP_KEY = process.env.RIDER_APP_KEY || 'curexigo-rider-key';
+const RIDER_ASSIGNABLE_STATUSES = new Set(['placed', 'confirmed', 'packed']);
+const TERMINAL_ORDER_STATUSES = new Set(['delivered', 'cancelled']);
+const AUTHORIZED_BRANCHES = [
+  {
+    id: 'BR-DEL-001',
+    name: 'Curexigo Authorized Branch - Connaught Place',
+    address: 'Connaught Place, New Delhi',
+    latitude: 28.6315,
+    longitude: 77.2167,
+  },
+  {
+    id: 'BR-MUM-002',
+    name: 'Curexigo Authorized Branch - Andheri East',
+    address: 'Andheri East, Mumbai',
+    latitude: 19.1136,
+    longitude: 72.8697,
+  },
+  {
+    id: 'BR-BLR-003',
+    name: 'Curexigo Authorized Branch - Indiranagar',
+    address: 'Indiranagar, Bengaluru',
+    latitude: 12.9784,
+    longitude: 77.6408,
+  },
+  {
+    id: 'BR-HYD-004',
+    name: 'Curexigo Authorized Branch - Banjara Hills',
+    address: 'Banjara Hills, Hyderabad',
+    latitude: 17.4125,
+    longitude: 78.4483,
+  },
+  {
+    id: 'BR-PUN-005',
+    name: 'Curexigo Authorized Branch - Shivaji Nagar',
+    address: 'Shivaji Nagar, Pune',
+    latitude: 18.5308,
+    longitude: 73.8474,
+  },
+  {
+    id: 'BR-KOL-006',
+    name: 'Curexigo Authorized Branch - Salt Lake',
+    address: 'Salt Lake, Kolkata',
+    latitude: 22.5726,
+    longitude: 88.4231,
+  },
+];
 
 function generateOrderNumber() {
   const timestamp = Date.now().toString().slice(-8);
@@ -146,6 +192,130 @@ function resolveFallbackEta(status, createdAt) {
   return Math.max(5, Math.round(base - elapsedMinutes * 0.25));
 }
 
+function toRadians(value) {
+  return (Number(value) * Math.PI) / 180;
+}
+
+function calculateDistanceInKm(latA, lngA, latB, lngB) {
+  const earthRadiusKm = 6371;
+  const dLat = toRadians(latB - latA);
+  const dLng = toRadians(lngB - lngA);
+  const sinLat = Math.sin(dLat / 2);
+  const sinLng = Math.sin(dLng / 2);
+  const haversine =
+    sinLat * sinLat +
+    Math.cos(toRadians(latA)) * Math.cos(toRadians(latB)) * sinLng * sinLng;
+  const centralAngle = 2 * Math.atan2(Math.sqrt(haversine), Math.sqrt(1 - haversine));
+  return earthRadiusKm * centralAngle;
+}
+
+function getNearestBranchForOrder(order, riderCoordinates = {}) {
+  if (AUTHORIZED_BRANCHES.length === 0) {
+    return null;
+  }
+
+  const shippingLatitude = normalizeCoordinate(order?.shippingAddress?.latitude, -90, 90);
+  const shippingLongitude = normalizeCoordinate(order?.shippingAddress?.longitude, -180, 180);
+  const riderLatitude = normalizeCoordinate(riderCoordinates.latitude, -90, 90);
+  const riderLongitude = normalizeCoordinate(riderCoordinates.longitude, -180, 180);
+
+  const hasShippingCoords =
+    shippingLatitude !== null &&
+    shippingLongitude !== null &&
+    !Number.isNaN(shippingLatitude) &&
+    !Number.isNaN(shippingLongitude);
+  const hasRiderCoords =
+    riderLatitude !== null &&
+    riderLongitude !== null &&
+    !Number.isNaN(riderLatitude) &&
+    !Number.isNaN(riderLongitude);
+
+  const baseLat = hasShippingCoords ? shippingLatitude : hasRiderCoords ? riderLatitude : null;
+  const baseLng = hasShippingCoords ? shippingLongitude : hasRiderCoords ? riderLongitude : null;
+
+  let nearestBranch = AUTHORIZED_BRANCHES[0];
+  let nearestDistance = null;
+
+  if (baseLat !== null && baseLng !== null) {
+    for (const branch of AUTHORIZED_BRANCHES) {
+      const distance = calculateDistanceInKm(baseLat, baseLng, branch.latitude, branch.longitude);
+      if (nearestDistance === null || distance < nearestDistance) {
+        nearestDistance = distance;
+        nearestBranch = branch;
+      }
+    }
+  }
+
+  return {
+    ...nearestBranch,
+    distanceKm:
+      nearestDistance === null || Number.isNaN(nearestDistance)
+        ? null
+        : Number(nearestDistance.toFixed(2)),
+  };
+}
+
+function ensureRiderAppAuthorization(req, res) {
+  const riderAppKey = String(req.get('x-rider-app-key') || '').trim();
+  if (!riderAppKey || riderAppKey !== RIDER_APP_KEY) {
+    res.status(401).json({ msg: 'Unauthorized rider app request' });
+    return false;
+  }
+
+  return true;
+}
+
+function emitOrderSocketUpdate(req, order, options = {}) {
+  const { eventName = 'order:updated' } = options;
+  const io = req?.app?.get('io');
+  if (!io || !order) {
+    return;
+  }
+
+  const payload = mapOrder(order, { includePrescriptionDataUrl: false });
+  const orderRoom = `order:${payload.id}`;
+
+  io.to(orderRoom).emit('order:updated', payload);
+  io.to('riders').emit('order:updated', payload);
+  if (payload.tracking?.riderId) {
+    io.to(`rider:${payload.tracking.riderId}`).emit('order:updated', payload);
+  }
+
+  if (eventName !== 'order:updated') {
+    io.to('riders').emit(eventName, payload);
+  }
+}
+
+async function syncUserLocationFromOrder(order) {
+  const userLatitude = normalizeCoordinate(order?.shippingAddress?.latitude, -90, 90);
+  const userLongitude = normalizeCoordinate(order?.shippingAddress?.longitude, -180, 180);
+
+  if (
+    userLatitude === null ||
+    userLongitude === null ||
+    Number.isNaN(userLatitude) ||
+    Number.isNaN(userLongitude)
+  ) {
+    return;
+  }
+
+  await User.updateOne(
+    { _id: order.user },
+    {
+      $set: {
+        lastKnownLocation: {
+          latitude: userLatitude,
+          longitude: userLongitude,
+          address: buildAddressLabel(order.shippingAddress || {}),
+          updatedAt: new Date(),
+        },
+        latitude: userLatitude,
+        longitude: userLongitude,
+      },
+    }
+  );
+}
+
 async function findOrderByIdentifier(orderId) {
   const normalizedOrderId = String(orderId || '').trim();
   if (!normalizedOrderId) {
@@ -230,9 +400,19 @@ function mapOrder(order, options = {}) {
       uploadedAt: order.prescription?.uploadedAt || null,
     },
     tracking: {
+      riderId: order.tracking?.riderId || '',
       riderName: order.tracking?.riderName || '',
       riderPhone: order.tracking?.riderPhone || '',
       riderVehicle: order.tracking?.riderVehicle || '',
+      acceptedAt: order.tracking?.acceptedAt || null,
+      branchId: order.tracking?.branchId || '',
+      branchName: order.tracking?.branchName || '',
+      branchAddress: order.tracking?.branchAddress || '',
+      branchLatitude: normalizeCoordinate(order.tracking?.branchLatitude, -90, 90),
+      branchLongitude: normalizeCoordinate(order.tracking?.branchLongitude, -180, 180),
+      branchDistanceKm:
+        normalizePositiveNumber(order.tracking?.branchDistanceKm) ?? null,
+      branchCollectedAt: order.tracking?.branchCollectedAt || null,
       etaMinutes:
         normalizePositiveNumber(order.tracking?.etaMinutes) ??
         resolveFallbackEta(order.status, order.createdAt),
@@ -490,7 +670,9 @@ exports.createOrder = async (req, res) => {
       );
     }
 
-    return res.status(201).json({ order: mapOrder(savedOrder, { includePrescriptionDataUrl: true }) });
+    const mappedOrder = mapOrder(savedOrder, { includePrescriptionDataUrl: true });
+    emitOrderSocketUpdate(req, savedOrder, { eventName: 'order:new' });
+    return res.status(201).json({ order: mappedOrder });
   } catch (error) {
     console.error('Failed to create order:', error.message);
 
@@ -538,9 +720,8 @@ exports.getOrderById = async (req, res) => {
 
 exports.updateOrderTracking = async (req, res) => {
   try {
-    const riderAppKey = String(req.get('x-rider-app-key') || '').trim();
-    if (!riderAppKey || riderAppKey !== RIDER_APP_KEY) {
-      return res.status(401).json({ msg: 'Unauthorized rider app request' });
+    if (!ensureRiderAppAuthorization(req, res)) {
+      return undefined;
     }
 
     const order = await findOrderByIdentifier(req.params.orderId);
@@ -548,7 +729,7 @@ exports.updateOrderTracking = async (req, res) => {
       return res.status(404).json({ msg: 'Order not found' });
     }
 
-    const { status, etaMinutes, riderName, riderPhone, riderVehicle } = req.body || {};
+    const { status, etaMinutes, riderName, riderPhone, riderVehicle, riderId } = req.body || {};
 
     if (status !== undefined) {
       const normalizedStatus = String(status || '').toLowerCase();
@@ -564,6 +745,10 @@ exports.updateOrderTracking = async (req, res) => {
         return res.status(400).json({ msg: 'Invalid ETA value' });
       }
       order.tracking.etaMinutes = parsedEta;
+    }
+
+    if (riderId !== undefined) {
+      order.tracking.riderId = String(riderId || '').trim();
     }
 
     if (riderName !== undefined) {
@@ -600,41 +785,361 @@ exports.updateOrderTracking = async (req, res) => {
       order.riderLongitude = lng;
       order.riderLocationUpdatedAt = new Date();
 
-      if (status === undefined && !['delivered', 'cancelled'].includes(order.status)) {
+      if (status === undefined && !TERMINAL_ORDER_STATUSES.has(order.status)) {
         order.status = 'out_for_delivery';
       }
     }
 
     await order.save();
-
-    const userLatitude = normalizeCoordinate(order.shippingAddress?.latitude, -90, 90);
-    const userLongitude = normalizeCoordinate(order.shippingAddress?.longitude, -180, 180);
-    if (
-      userLatitude !== null &&
-      userLongitude !== null &&
-      !Number.isNaN(userLatitude) &&
-      !Number.isNaN(userLongitude)
-    ) {
-      await User.updateOne(
-        { _id: order.user },
-        {
-          $set: {
-            lastKnownLocation: {
-              latitude: userLatitude,
-              longitude: userLongitude,
-              address: buildAddressLabel(order.shippingAddress || {}),
-              updatedAt: new Date(),
-            },
-            latitude: userLatitude,
-            longitude: userLongitude,
-          },
-        }
-      );
-    }
+    await syncUserLocationFromOrder(order);
+    emitOrderSocketUpdate(req, order);
 
     return res.json({ order: mapOrder(order, { includePrescriptionDataUrl: false }) });
   } catch (error) {
     console.error('Failed to update order tracking:', error.message);
     return res.status(500).json({ msg: 'Failed to update order tracking' });
+  }
+};
+
+exports.getRiderAvailableOrders = async (req, res) => {
+  try {
+    if (!ensureRiderAppAuthorization(req, res)) {
+      return undefined;
+    }
+
+    const orders = await Order.find({
+      status: { $in: Array.from(RIDER_ASSIGNABLE_STATUSES) },
+      $or: [{ 'tracking.riderId': { $exists: false } }, { 'tracking.riderId': '' }],
+    })
+      .sort({ createdAt: 1 })
+      .limit(100);
+
+    return res.json({
+      orders: orders.map((order) => mapOrder(order, { includePrescriptionDataUrl: false })),
+    });
+  } catch (error) {
+    console.error('Failed to load rider available orders:', error.message);
+    return res.status(500).json({ msg: 'Failed to load available orders' });
+  }
+};
+
+exports.getRiderAssignedOrders = async (req, res) => {
+  try {
+    if (!ensureRiderAppAuthorization(req, res)) {
+      return undefined;
+    }
+
+    const riderId = String(req.query.riderId || '').trim();
+    if (!riderId) {
+      return res.status(400).json({ msg: 'riderId query is required' });
+    }
+
+    const includeCompleted = String(req.query.includeCompleted || '').toLowerCase() === 'true';
+    const statusFilter = includeCompleted
+      ? {}
+      : { status: { $nin: Array.from(TERMINAL_ORDER_STATUSES) } };
+
+    const orders = await Order.find({
+      'tracking.riderId': riderId,
+      ...statusFilter,
+    })
+      .sort({ createdAt: -1 })
+      .limit(100);
+
+    return res.json({
+      orders: orders.map((order) => mapOrder(order, { includePrescriptionDataUrl: false })),
+    });
+  } catch (error) {
+    console.error('Failed to load rider assigned orders:', error.message);
+    return res.status(500).json({ msg: 'Failed to load rider assigned orders' });
+  }
+};
+
+exports.acceptOrderByRider = async (req, res) => {
+  try {
+    if (!ensureRiderAppAuthorization(req, res)) {
+      return undefined;
+    }
+
+    const order = await findOrderByIdentifier(req.params.orderId);
+    if (!order) {
+      return res.status(404).json({ msg: 'Order not found' });
+    }
+
+    if (TERMINAL_ORDER_STATUSES.has(order.status)) {
+      return res.status(400).json({ msg: 'This order is already closed' });
+    }
+
+    if (!RIDER_ASSIGNABLE_STATUSES.has(order.status) && order.status !== 'out_for_delivery') {
+      return res.status(400).json({ msg: 'This order cannot be accepted right now' });
+    }
+
+    const riderId = String(req.body?.riderId || '').trim();
+    const riderName = String(req.body?.riderName || '').trim();
+    const riderPhone = String(req.body?.riderPhone || '').trim();
+    const riderVehicle = String(req.body?.riderVehicle || '').trim();
+
+    if (!riderId || !riderName) {
+      return res.status(400).json({ msg: 'riderId and riderName are required' });
+    }
+
+    if (order.tracking?.riderId && order.tracking.riderId !== riderId) {
+      return res.status(409).json({ msg: 'Order already accepted by another rider' });
+    }
+
+    order.tracking.riderId = riderId;
+    order.tracking.riderName = riderName;
+    order.tracking.riderPhone = riderPhone;
+    order.tracking.riderVehicle = riderVehicle;
+    if (!order.tracking.acceptedAt) {
+      order.tracking.acceptedAt = new Date();
+    }
+
+    const riderCoordinates = extractRiderCoordinates(req.body || {});
+    if (riderCoordinates.wasProvided) {
+      if (
+        riderCoordinates.latitude === null ||
+        riderCoordinates.longitude === null ||
+        Number.isNaN(riderCoordinates.latitude) ||
+        Number.isNaN(riderCoordinates.longitude)
+      ) {
+        return res.status(400).json({ msg: 'Invalid rider location' });
+      }
+
+      order.tracking.riderLocation = {
+        lat: riderCoordinates.latitude,
+        lng: riderCoordinates.longitude,
+        updatedAt: new Date(),
+      };
+      order.riderLatitude = riderCoordinates.latitude;
+      order.riderLongitude = riderCoordinates.longitude;
+      order.riderLocationUpdatedAt = new Date();
+    }
+
+    const nearestBranch = getNearestBranchForOrder(order, riderCoordinates);
+    if (nearestBranch) {
+      order.tracking.branchId = nearestBranch.id;
+      order.tracking.branchName = nearestBranch.name;
+      order.tracking.branchAddress = nearestBranch.address;
+      order.tracking.branchLatitude = nearestBranch.latitude;
+      order.tracking.branchLongitude = nearestBranch.longitude;
+      order.tracking.branchDistanceKm = nearestBranch.distanceKm;
+    }
+
+    if (order.status === 'placed') {
+      order.status = 'confirmed';
+    }
+
+    if (!Number.isFinite(Number(order.tracking?.etaMinutes))) {
+      order.tracking.etaMinutes = resolveFallbackEta(order.status, order.createdAt);
+    }
+
+    await order.save();
+    await syncUserLocationFromOrder(order);
+    emitOrderSocketUpdate(req, order);
+
+    return res.json({ order: mapOrder(order, { includePrescriptionDataUrl: false }) });
+  } catch (error) {
+    console.error('Failed to accept order by rider:', error.message);
+    return res.status(500).json({ msg: 'Failed to accept order' });
+  }
+};
+
+exports.collectOrderFromBranch = async (req, res) => {
+  try {
+    if (!ensureRiderAppAuthorization(req, res)) {
+      return undefined;
+    }
+
+    const order = await findOrderByIdentifier(req.params.orderId);
+    if (!order) {
+      return res.status(404).json({ msg: 'Order not found' });
+    }
+
+    if (TERMINAL_ORDER_STATUSES.has(order.status)) {
+      return res.status(400).json({ msg: 'This order is already closed' });
+    }
+
+    const riderId = String(req.body?.riderId || '').trim();
+    if (order.tracking?.riderId && riderId && order.tracking.riderId !== riderId) {
+      return res.status(403).json({ msg: 'Order belongs to a different rider' });
+    }
+
+    if (!order.tracking?.riderId && riderId) {
+      order.tracking.riderId = riderId;
+    }
+
+    order.status = 'packed';
+    order.tracking.branchCollectedAt = new Date();
+
+    const etaMinutes = req.body?.etaMinutes;
+    if (etaMinutes !== undefined) {
+      const parsedEta = normalizePositiveNumber(etaMinutes);
+      if (parsedEta === null) {
+        return res.status(400).json({ msg: 'Invalid ETA value' });
+      }
+      order.tracking.etaMinutes = parsedEta;
+    }
+
+    const riderCoordinates = extractRiderCoordinates(req.body || {});
+    if (riderCoordinates.wasProvided) {
+      if (
+        riderCoordinates.latitude === null ||
+        riderCoordinates.longitude === null ||
+        Number.isNaN(riderCoordinates.latitude) ||
+        Number.isNaN(riderCoordinates.longitude)
+      ) {
+        return res.status(400).json({ msg: 'Invalid rider location' });
+      }
+
+      order.tracking.riderLocation = {
+        lat: riderCoordinates.latitude,
+        lng: riderCoordinates.longitude,
+        updatedAt: new Date(),
+      };
+      order.riderLatitude = riderCoordinates.latitude;
+      order.riderLongitude = riderCoordinates.longitude;
+      order.riderLocationUpdatedAt = new Date();
+    }
+
+    await order.save();
+    emitOrderSocketUpdate(req, order);
+    return res.json({ order: mapOrder(order, { includePrescriptionDataUrl: false }) });
+  } catch (error) {
+    console.error('Failed to mark branch pickup:', error.message);
+    return res.status(500).json({ msg: 'Failed to update branch pickup status' });
+  }
+};
+
+exports.startOrderDelivery = async (req, res) => {
+  try {
+    if (!ensureRiderAppAuthorization(req, res)) {
+      return undefined;
+    }
+
+    const order = await findOrderByIdentifier(req.params.orderId);
+    if (!order) {
+      return res.status(404).json({ msg: 'Order not found' });
+    }
+
+    if (TERMINAL_ORDER_STATUSES.has(order.status)) {
+      return res.status(400).json({ msg: 'This order is already closed' });
+    }
+
+    const riderId = String(req.body?.riderId || '').trim();
+    if (order.tracking?.riderId && riderId && order.tracking.riderId !== riderId) {
+      return res.status(403).json({ msg: 'Order belongs to a different rider' });
+    }
+    if (!order.tracking?.riderId && riderId) {
+      order.tracking.riderId = riderId;
+    }
+
+    order.status = 'out_for_delivery';
+
+    const etaMinutes = req.body?.etaMinutes;
+    if (etaMinutes !== undefined) {
+      const parsedEta = normalizePositiveNumber(etaMinutes);
+      if (parsedEta === null) {
+        return res.status(400).json({ msg: 'Invalid ETA value' });
+      }
+      order.tracking.etaMinutes = parsedEta;
+    }
+
+    const riderCoordinates = extractRiderCoordinates(req.body || {});
+    if (riderCoordinates.wasProvided) {
+      if (
+        riderCoordinates.latitude === null ||
+        riderCoordinates.longitude === null ||
+        Number.isNaN(riderCoordinates.latitude) ||
+        Number.isNaN(riderCoordinates.longitude)
+      ) {
+        return res.status(400).json({ msg: 'Invalid rider location' });
+      }
+
+      order.tracking.riderLocation = {
+        lat: riderCoordinates.latitude,
+        lng: riderCoordinates.longitude,
+        updatedAt: new Date(),
+      };
+      order.riderLatitude = riderCoordinates.latitude;
+      order.riderLongitude = riderCoordinates.longitude;
+      order.riderLocationUpdatedAt = new Date();
+    }
+
+    await order.save();
+    emitOrderSocketUpdate(req, order);
+    return res.json({ order: mapOrder(order, { includePrescriptionDataUrl: false }) });
+  } catch (error) {
+    console.error('Failed to start order delivery:', error.message);
+    return res.status(500).json({ msg: 'Failed to start delivery' });
+  }
+};
+
+exports.completeOrderDelivery = async (req, res) => {
+  try {
+    if (!ensureRiderAppAuthorization(req, res)) {
+      return undefined;
+    }
+
+    const order = await findOrderByIdentifier(req.params.orderId);
+    if (!order) {
+      return res.status(404).json({ msg: 'Order not found' });
+    }
+
+    if (order.status === 'cancelled') {
+      return res.status(400).json({ msg: 'This order has been cancelled' });
+    }
+
+    const riderId = String(req.body?.riderId || '').trim();
+    if (order.tracking?.riderId && riderId && order.tracking.riderId !== riderId) {
+      return res.status(403).json({ msg: 'Order belongs to a different rider' });
+    }
+
+    order.status = 'delivered';
+    order.tracking.etaMinutes = 0;
+    if (order.paymentMethod === 'cod' && order.paymentStatus !== 'paid') {
+      order.paymentStatus = 'paid';
+    }
+
+    const riderCoordinates = extractRiderCoordinates(req.body || {});
+    if (riderCoordinates.wasProvided) {
+      if (
+        riderCoordinates.latitude === null ||
+        riderCoordinates.longitude === null ||
+        Number.isNaN(riderCoordinates.latitude) ||
+        Number.isNaN(riderCoordinates.longitude)
+      ) {
+        return res.status(400).json({ msg: 'Invalid rider location' });
+      }
+
+      order.tracking.riderLocation = {
+        lat: riderCoordinates.latitude,
+        lng: riderCoordinates.longitude,
+        updatedAt: new Date(),
+      };
+      order.riderLatitude = riderCoordinates.latitude;
+      order.riderLongitude = riderCoordinates.longitude;
+      order.riderLocationUpdatedAt = new Date();
+    }
+
+    await order.save();
+    emitOrderSocketUpdate(req, order);
+    return res.json({ order: mapOrder(order, { includePrescriptionDataUrl: false }) });
+  } catch (error) {
+    console.error('Failed to complete delivery:', error.message);
+    return res.status(500).json({ msg: 'Failed to complete delivery' });
+  }
+};
+
+exports.getRiderBranches = async (req, res) => {
+  try {
+    if (!ensureRiderAppAuthorization(req, res)) {
+      return undefined;
+    }
+
+    return res.json({ branches: AUTHORIZED_BRANCHES });
+  } catch (error) {
+    console.error('Failed to load authorized branches:', error.message);
+    return res.status(500).json({ msg: 'Failed to load branches' });
   }
 };

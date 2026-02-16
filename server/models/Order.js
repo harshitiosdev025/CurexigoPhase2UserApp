@@ -186,6 +186,11 @@ const RiderLocationSchema = new mongoose.Schema(
 
 const TrackingSchema = new mongoose.Schema(
   {
+    riderId: {
+      type: String,
+      default: '',
+      trim: true,
+    },
     riderName: {
       type: String,
       default: '',
@@ -200,6 +205,46 @@ const TrackingSchema = new mongoose.Schema(
       type: String,
       default: '',
       trim: true,
+    },
+    acceptedAt: {
+      type: Date,
+      default: null,
+    },
+    branchId: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    branchName: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    branchAddress: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    branchLatitude: {
+      type: Number,
+      min: -90,
+      max: 90,
+      default: null,
+    },
+    branchLongitude: {
+      type: Number,
+      min: -180,
+      max: 180,
+      default: null,
+    },
+    branchDistanceKm: {
+      type: Number,
+      min: 0,
+      default: null,
+    },
+    branchCollectedAt: {
+      type: Date,
+      default: null,
     },
     etaMinutes: {
       type: Number,

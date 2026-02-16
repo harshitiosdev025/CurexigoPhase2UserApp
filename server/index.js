@@ -14,6 +14,7 @@ const io = new Server(server, {
     methods: ['GET', 'POST']
   }
 });
+app.set('io', io);
 
 app.use(cors());
 app.use(express.json());
@@ -41,6 +42,33 @@ app.get('/', (req, res) => {
 // Socket.io Connection
 io.on('connection', (socket) => {
   console.log('User connected:', socket.id);
+
+  socket.on('rider:join', (payload = {}) => {
+    const riderId = String(payload.riderId || '').trim();
+    socket.join('riders');
+    if (riderId) {
+      socket.join(`rider:${riderId}`);
+    }
+    socket.emit('rider:joined', { riderId });
+  });
+
+  socket.on('user:watch-order', (payload = {}) => {
+    const orderId = String(payload.orderId || '').trim();
+    if (!orderId) {
+      return;
+    }
+    socket.join(`order:${orderId}`);
+    socket.emit('order:watching', { orderId });
+  });
+
+  socket.on('rider:watch-order', (payload = {}) => {
+    const orderId = String(payload.orderId || '').trim();
+    if (!orderId) {
+      return;
+    }
+    socket.join(`order:${orderId}`);
+    socket.emit('order:watching', { orderId });
+  });
 
   socket.on('disconnect', () => {
     console.log('User disconnected:', socket.id);
